@@ -6,6 +6,11 @@
 
 use std::path::Path;
 
+/// 部署包层数上限（防止 `Vec::with_capacity(n)` 被恶意 `n` 打爆）。
+const MAX_LAYERS: usize = 1024;
+/// 单层输出通道上限；真实模型远小于此，仅作拒绝巨型声明用。
+const MAX_COUT: u32 = 65_536;
+
 /// 一层部署参数。
 #[derive(Clone)]
 pub struct TpmLayer {
@@ -132,7 +137,13 @@ impl TpmModel {
             return Err(format!("TPM1 版本 {ver} 未支持"));
         }
         let n = take_u32(&b, &mut at)? as usize;
-        let mut layers = Vec::with_capacity(n);
+        if n > MAX_LAYERS {
+            return Err(format!("TPM1 层数 {n} 超过上限 {MAX_LAYERS}"));
+        }
+        let mut layers = Vec::new();
+        layers
+            .try_reserve_exact(n)
+            .map_err(|_| format!("TPM1 层数 {n} 无法分配"))?;
         for _ in 0..n {
             let cin = take_u32(&b, &mut at)?;
             let cout = take_u32(&b, &mut at)?;
@@ -140,17 +151,37 @@ impl TpmModel {
             let relu = take_u32(&b, &mut at)? != 0;
             let convt = take_u32(&b, &mut at)? != 0;
             let nw = take_u32(&b, &mut at)? as usize;
+            if cout == 0 || cout > MAX_COUT {
+                return Err(format!("TPM1 cout={cout} 非法（上限 {MAX_COUT}）"));
+            }
             let qs = b.get(at..at + nw).ok_or("TPM1 截断（q）")?;
             let q: Vec<i8> = qs.iter().map(|&v| v as i8).collect();
             at += nw;
+            // scale/gamma/beta/bias 各 `cout` 个 f32：先核剩余长度，再分配。
+            let slots = cout as usize;
+            let need = slots
+                .checked_mul(4)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| format!("TPM1 cout={cout} 尺寸溢出"))?;
+            if b.len().saturating_sub(at) < need {
+                return Err(format!(
+                    "TPM1 截断：cout={cout} 需要 {need} 字节 scale/γ/β/bias，剩余 {}",
+                    b.len().saturating_sub(at)
+                ));
+            }
             let take_f = |count: usize, b: &[u8], at: &mut usize| -> Result<Vec<f32>, String> {
-                let mut v = vec![0.0f32; count];
-                for x in &mut v {
-                    *x = f32::from_bits(take_u32(b, at)?);
+                let nbytes = count
+                    .checked_mul(4)
+                    .ok_or_else(|| "TPM1 f32 计数溢出".to_string())?;
+                if b.len().saturating_sub(*at) < nbytes {
+                    return Err("TPM1 截断（f32）".into());
+                }
+                let mut v = Vec::with_capacity(count);
+                for _ in 0..count {
+                    v.push(f32::from_bits(take_u32(b, at)?));
                 }
                 Ok(v)
             };
-            let slots = cout as usize;
             let scale = take_f(slots, &b, &mut at)?;
             let gamma = take_f(slots, &b, &mut at)?;
             let beta = take_f(slots, &b, &mut at)?;
@@ -229,6 +260,30 @@ mod tests {
         assert_eq!(back.layers.len(), 1);
         assert_eq!(back.layers[0].q, vec![1, 0, -1, 1]);
         assert_eq!(back.layers[0].effective(), m.layers[0].effective());
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// #5：40 字节 `bad.tpm`，`cout=0xFFFFFFFF`，不得按声明尺寸分配。
+    #[test]
+    fn tpm_rejects_huge_cout_without_alloc() {
+        // magic TPM1\0\0\0\0 | ver=1 | n=1 | cin=1 | cout=0xFFFFFFFF | kk=1 | relu=0 | convt=0 | nw=0
+        let bad: [u8; 40] = [
+            0x54, 0x50, 0x4d, 0x31, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let dir = std::env::temp_dir().join("trit-parts-tpm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("bad.tpm");
+        std::fs::write(&p, bad).unwrap();
+        let err = match TpmModel::load(&p) {
+            Ok(_) => panic!("huge cout must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("cout") || err.contains("截断") || err.contains("上限"),
+            "unexpected error: {err}"
+        );
         std::fs::remove_file(&p).ok();
     }
 }
